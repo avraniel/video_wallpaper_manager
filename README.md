@@ -1,133 +1,134 @@
-🎬 Video Wallpaper Manager
+<div align="center">
 
+# 🎬 Video Wallpaper Manager
 
-A unified Windows application for managing video wallpapers with online discovery, smooth transitions, and global keyboard shortcuts.
+**Bring your Windows desktop to life.**
 
- 
-<img width="1914" height="1071" alt="Screenshot 2026-03-11 212042" src="https://github.com/user-attachments/assets/959823df-a384-4904-8fd3-29a59218de51" />
-<img width="1914" height="1071" alt="Screenshot 2026-03-11 211951" src="https://github.com/user-attachments/assets/810cabd0-6512-4af2-a517-317138537510" />
+Discover, download and enjoy animated wallpapers across your monitors — powered by MPV.
 
- Platform 
-✨ Features
-🔍 Discover
-Search and download wallpapers from MoeWalls.com
-Live preview thumbnails
-One-click download with progress bar
-Auto-import to library
-📁 Library
-Grid view of all local wallpapers
-Set wallpaper directly from library
-Add videos from file dialog
-Quick actions: Previous, Next, Random
-🖥️ Display
-Multi-monitor support: Span, Duplicate, or Individual modes
-Smooth crossfade transitions (configurable duration)
-Per-monitor assignment (Individual mode)
-Auto-change timer with interval setting
-⌨️ Keyboard Shortcuts
-Global hotkeys that work even when minimized
-Customizable shortcuts in Settings
-Default shortcuts:
-Ctrl+Shift+N - Next wallpaper
-Ctrl+Shift+P - Previous wallpaper
-Ctrl+Shift+R - Random wallpaper
-Ctrl+Shift+T - Pause/Resume
-🔔 System Tray
-Minimize to system tray
-Tray menu with quick actions
-Custom application icon
-🚀 Installation
-Prerequisites
-Windows 10/11
-MPV installed and in PATH
-Python 3.8+ (for running from source)
-Option 1: Download Pre-built EXE
-Download the latest release from Releases
-Extract the ZIP file
-Run VideoWallpaperManager.exe
-Option 2: Run from Source
-bash
-Copy
-# Clone the repository
-git clone https://github.com/avraniel/video-wallpaper-manager.git
-cd video-wallpaper-manager
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=for-the-badge&logo=windows)
+![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Source](https://img.shields.io/badge/Source-v9.5-E63946?style=for-the-badge)
+[![License](https://img.shields.io/badge/License-MIT-2EA44F?style=for-the-badge)](LICENSE)
 
-# Install dependencies
-pip install -r requirements.txt
+[Download releases](https://github.com/avraniel/video_wallpaper_manager/releases) · [Getting started](#getting-started) · [Features](#features) · [Report an issue](https://github.com/avraniel/video_wallpaper_manager/issues)
 
-# Run the application
-python video_wallpaper_manager.py
-📦 Building from Source
-To create a standalone EXE:
-bash
-Copy
-# Install PyInstaller
-pip install pyinstaller
+<img width="900" alt="Video Wallpaper Manager application screenshot" src="https://github.com/user-attachments/assets/959823df-a384-4904-8fd3-29a59218de51" />
 
-# Build the executable
-python -m PyInstaller --windowed --name "VideoWallpaperManager" video_wallpaper_manager.py
+</div>
 
-# Or use the build script
-python build.py
-The executable will be created in dist/VideoWallpaperManager/.
+---
 
+## Features
 
-🎯 Usage
-First Launch: The app will create a wallpapers folder in the same directory
-Discover Tab: Search and download wallpapers from MoeWalls
-Library Tab: Manage your local collection and set wallpapers
-Display Tab: Configure multi-monitor settings and transitions
-Settings Tab: Customize keyboard shortcuts and general settings
+| | Experience |
+| :--- | :--- |
+| 🎬 **Live wallpapers** | Play local videos as desktop backgrounds using MPV. |
+| 🔎 **Online discovery** | Browse MoeWalls, preview thumbnails and download videos with progress indicators. |
+| 🗂️ **Wallpaper library** | Manage local videos and quickly select, import or shuffle wallpapers. |
+| 🖥️ **Multi-monitor support** | Span, duplicate or assign wallpapers individually. |
+| ✨ **Smooth transitions** | Configurable crossfade duration and automatic wallpaper rotation. |
+| ⌨️ **Global shortcuts** | Switch wallpapers or pause playback without opening the app. |
+| 🔔 **System tray** | Keep the manager out of the way with quick playback controls. |
+| 🚀 **Windows startup** | Restore your last wallpaper automatically when you sign in. |
 
+## Screenshots
 
-🛠️ Configuration
-Settings are stored in config.json:
-JSON
-Copy
-{
-  "mode": "individual",
-  "transition_duration": 1.2,
-  "auto_change_enabled": false,
-  "auto_change_interval": 300,
-  "shortcuts_enabled": true,
-  "shortcuts": {
-    "next": "<ctrl>+<shift>+n",
-    "prev": "<ctrl>+<shift>+p",
-    "random": "<ctrl>+<shift>+r",
-    "toggle": "<ctrl>+<shift>+t"
-  }
-}
+<div align="center">
+<img width="900" alt="Additional Video Wallpaper Manager interface screenshot" src="https://github.com/user-attachments/assets/810cabd0-6512-4af2-a517-317138537510" />
+</div>
 
-📋 Requirements
-Windows 10/11
-MPV media player
-Python 3.8+ (for source)
-Dependencies (see requirements.txt):
-PyQt6
-requests
-beautifulsoup4
-pillow
-screeninfo
-pywin32
-pynput (optional, for keyboard shortcuts)
+## What's new in v9.5
 
-🤝 Contributing
-Contributions are welcome! Please feel free to submit a Pull Request.
+- Automatic wallpaper rotation every 30 minutes on a fresh installation.
+- Shuffle-bag playback avoids repeats until the cycle completes.
+- Keyword-based auto-download with a 24-hour refresh guard.
+- New 60-minute interval preset.
+- Existing settings retained when upgrading.
 
-📝 License
-This project is licensed under the MIT License - see the LICENSE file for details.
+Auto-download requires saved keywords under **Settings → Auto Keywords** and the application must be running. Windows runtime verification for v9.5 is still pending.
 
-🙏 Acknowledgments
+[Read the changelog](CHANGELOG_v9.5.txt) · [Testing checklist](TEST_V95.md)
 
-MPV Player - Video playback
+## Getting started
 
-MoeWalls - Wallpaper source
+### Option 1 — Download an executable
 
-PyInstaller - EXE building
+Visit the [Releases page](https://github.com/avraniel/video_wallpaper_manager/releases) to download the published executable.
 
-UPX - Executable compression
+> [!NOTE]
+> The published release is tagged `version4`. The current source includes v9.5 changes; a v9.5 executable is not currently published.
 
+### Option 2 — Run from source
 
-Made with ❤️ by Raniel
+**Requirements:** Windows 10/11, Python 3.12 (64-bit recommended by the build guide), Git and [MPV](https://mpv.io/installation/).
 
-https://buymeacoffee.com/avraniel                
+Run in PowerShell:
+
+```powershell
+git clone https://github.com/avraniel/video_wallpaper_manager.git
+cd video_wallpaper_manager
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe video_wallpaper_manager.py
+```
+
+Install MPV in PATH or at `C:\Program Files\MPV Player\mpv.exe`.
+
+### Option 3 — Build a portable Windows executable
+
+Run `BUILD_WINDOWS.bat` on Windows. The packaged application is created at:
+
+```text
+dist/VideoWallpaperManager/VideoWallpaperManager.exe
+```
+
+Keep the entire output directory together. For portable MPV bundling, follow the guides below. Do not disable Windows Smart App Control to run unsigned binaries.
+
+[Windows build guide](BUILD_GUIDE.md) · [MPV bundle guide](MPV_BUNDLE_GUIDE.md)
+
+## How to use
+
+| Section | Purpose |
+| --- | --- |
+| Discover | Browse and download video wallpapers. |
+| Library | Import, organize and apply local videos. |
+| Display | Select monitor layout, transitions and playback settings. |
+| Settings | Configure shortcuts, automation and Windows startup. |
+
+### Default keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl + Shift + N` | Next wallpaper |
+| `Ctrl + Shift + P` | Previous wallpaper |
+| `Ctrl + Shift + R` | Random wallpaper |
+| `Ctrl + Shift + T` | Pause / resume |
+
+Shortcuts can be customized in Settings. Application preferences are stored in `config.json`.
+
+## Technology
+
+Built with Python, PyQt6, MPV, Requests, Beautiful Soup, Pillow, screeninfo, pywin32 and psutil. See [requirements.txt](requirements.txt) for dependencies. Windows packaging uses PyInstaller.
+
+## Contributing
+
+Suggestions, bug reports and pull requests are welcome. When reporting a problem, include your Windows version, monitor configuration, application version and steps to reproduce it.
+
+## License & credits
+
+The application source is licensed under the [MIT License](LICENSE). Third-party software and wallpapers retain their respective licenses. Download and use wallpapers only where permitted.
+
+Thanks to [MPV](https://mpv.io/), [MoeWalls](https://moewalls.com/), [PyInstaller](https://pyinstaller.org/) and [UPX](https://upx.github.io/).
+
+---
+
+<div align="center">
+
+**Made with ❤️ by Raniel**
+
+If you enjoy the project, consider giving it a ⭐.
+
+[![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/avraniel)
+
+</div>
