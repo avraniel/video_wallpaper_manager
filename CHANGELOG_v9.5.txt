@@ -1,0 +1,10 @@
+Video Wallpaper Manager v9.5 — Automation defaults
+
+- On first run, automatically change wallpaper every 30 minutes.
+- Shuffle-bag playback continues to avoid repeats until a cycle completes.
+- Keyword auto-download enabled by default, checked after startup and every 30 minutes, with a 24-hour refresh guard.
+- Auto-download requires at least one saved keyword and the app running; add keywords in Settings > Auto Keywords.
+- 60-minute preset added.
+- Existing user settings are retained and not overwritten on upgrade.
+- All v9.4.1 functionality and portable MPV build script retained.
+- Windows runtime not verified in this environment.
