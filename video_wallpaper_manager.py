@@ -22,6 +22,7 @@ import atexit
 import signal
 import psutil
 import shutil
+import tempfile
 import webbrowser
 from datetime import datetime
 from collections import deque
@@ -33,10 +34,10 @@ from PyQt6.QtWidgets import (
     QComboBox, QSlider, QCheckBox, QGroupBox, QGridLayout, 
     QSpinBox, QSystemTrayIcon, QMenu, QProgressBar, QFileDialog, 
     QFrame, QScrollArea, QRadioButton, QButtonGroup, QStyle,
-    QListWidget
+    QListWidget, QKeySequenceEdit
 )
-from PyQt6.QtGui import QPixmap, QIcon, QAction, QColor
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt6.QtGui import QPixmap, QIcon, QAction, QColor, QKeySequence
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QAbstractNativeEventFilter
 from PIL import Image
 from bs4 import BeautifulSoup
 import win32gui
@@ -44,9 +45,17 @@ import win32con
 import win32process
 import win32api
 from screeninfo import get_monitors
+from startup_manager import startup_enabled, set_startup_enabled, startup_command, get_registered_command
 
 # ==================== PATH CONFIGURATION ====================
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+# Persist settings in a writable user profile folder for packaged Windows EXEs.
+# Keep the original settings location when running the source script directly.
+if getattr(sys, "frozen", False):
+    _settings_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "VideoWallpaperManager")
+    os.makedirs(_settings_dir, exist_ok=True)
+else:
+    _settings_dir = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(_settings_dir, "settings.json")
 DEFAULT_VIDEO_PATH = os.path.join(os.path.expanduser("~"), "Videos", "wallpapers")
 
 def load_settings():
@@ -74,8 +83,9 @@ def load_settings():
 def save_settings(settings):
     """Save settings to JSON file"""
     try:
-        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
+        with open(SETTINGS_FILE + ".tmp", "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2)
+        os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)
         return True
     except Exception as e:
         print(f"Error saving settings: {e}")
@@ -119,12 +129,31 @@ RETRY_DELAY = 1
 PROCESS_CLEANUP_TIMEOUT = 3
 PROCESS_HEALTH_CHECK_INTERVAL = 5
 
+# Global hotkeys. Ctrl+Alt+<letter> is AltGr+<letter> on many keyboard layouts
+# (French, German, ...) and would block typing, so the defaults add Shift.
+HOTKEY_ACTIONS = ("next", "prev", "random", "toggle")
+HOTKEY_LABELS = {
+    "next": "Next wallpaper",
+    "prev": "Previous wallpaper",
+    "random": "Random (shuffle) wallpaper",
+    "toggle": "Stop / start wallpapers",
+}
+DEFAULT_SHORTCUTS = {
+    "next": "Ctrl+Alt+Shift+N",
+    "prev": "Ctrl+Alt+Shift+P",
+    "random": "Ctrl+Alt+Shift+R",
+    "toggle": "Ctrl+Alt+Shift+T",
+}
+LOGIN_RESTORE_MAX_ATTEMPTS = 5       # tries when restoring the wallpaper at Windows login
+LOGIN_RESTORE_RETRY_MS = 8000        # wait between tries
+LOGIN_RESTORE_VERIFY_MS = 15000      # how long to wait before checking it attached
+
 DEFAULT_SETTINGS = {
     "mode": "individual",
     "transition_duration": 1.2,
     "transition_fps": 60,
-    "auto_change_enabled": False,
-    "auto_change_interval": 300,
+    "auto_change_enabled": True,
+    "auto_change_interval": 1800,
     "monitor_assignments": {},
     "theme": "Dark",
     "accent_color": "#00d4aa",
@@ -148,6 +177,7 @@ class AppState:
         self.videos = []
         self.video_paths = set()
         self.current_index = 0
+        self.last_video_path = None
         self.processes = {}
         self.process_info = {}
         self.monitors = []
@@ -167,9 +197,23 @@ class AppState:
         self.save_dir = SAVE_DIR
         self.check_subfolders = False
         self.settings_tab = None
+        self.display_tab = None
         self.library_tab = None
         self.auto_change_thread = None
         self.preferred_format = "mp4"
+        # Keyword auto-download + shuffle
+        self.keywords = []
+        self.keyword_auto_download = True
+        self.keyword_per_run = 3
+        self.keyword_max_gb = 20
+        self.last_keyword_refresh = 0.0
+        self.keyword_thread = None
+        self.shuffle_queue = []
+        # Global hotkeys
+        self.shortcuts_enabled = True
+        self.shortcuts = dict(DEFAULT_SHORTCUTS)
+        self.hotkeys = None
+        self.hotkey_status = {}
 
     def log(self, message, level="INFO"):
         if self.shutting_down:
@@ -209,31 +253,42 @@ def scan_folder_for_videos(folder, recursive=False):
 
 def load_videos():
     """Load videos from all library paths"""
-    state.videos = []
-    state.video_paths = set()
-    
     settings = load_settings()
     check_subfolders = settings.get("check_subfolders", False)
-    
-    library_paths = [state.save_dir] + list(state.library_paths)
-    
+    auto_dir = get_auto_dir()
+    library_paths = ([state.save_dir]
+                     + ([auto_dir] if os.path.isdir(auto_dir) else [])
+                     + list(state.library_paths))
+    paths = set()
+
     for library_path in library_paths:
         if not os.path.exists(library_path):
             state.log(f"Library path does not exist: {library_path}", "WARNING")
             continue
-            
-        videos = scan_folder_for_videos(library_path, check_subfolders)
-        
-        for video_path in videos:
-            if video_path not in state.video_paths:
-                state.videos.append(video_path)
-                state.video_paths.add(video_path)
-    
-    state.videos.sort()
-    state.log(f"Loaded {len(state.videos)} videos from {len(library_paths)} location(s)")
-    
-    if state.videos and state.current_index >= len(state.videos):
-        state.current_index = 0
+        paths.update(scan_folder_for_videos(library_path, check_subfolders))
+
+    videos = sorted(paths)
+    migrated = False
+    with state.lock:
+        state.videos = videos
+        state.video_paths = paths
+        if videos:
+            for monitor, assignment in state.monitor_assignments.items():
+                if isinstance(assignment, int):
+                    state.monitor_assignments[monitor] = videos[assignment % len(videos)]
+                    migrated = True
+        state.current_index = videos.index(state.last_video_path) if state.last_video_path in paths else 0
+    if migrated:
+        save_config()
+    state.log(f"Loaded {len(videos)} videos from {len(library_paths)} location(s)")
+
+
+def monitor_video_index(monitor, default):
+    assignment = state.monitor_assignments.get(monitor)
+    if assignment in state.video_paths:
+        return state.videos.index(assignment)
+    return default % len(state.videos)
+
 
 def add_library_path(path):
     """Add a new library path and scan for videos"""
@@ -292,55 +347,64 @@ def add_video_to_library(source_path):
         return None
 
 def change_video_storage_location(new_path):
-    """Change the video storage location and migrate videos"""
-    if not os.path.exists(new_path):
-        try:
-            os.makedirs(new_path)
-        except Exception as e:
-            state.log(f"Error creating new directory: {e}", "ERROR")
-            return False
-    
+    """Copy requested videos before committing the new storage location."""
+    global SAVE_DIR, CONFIG_FILE, LOG_FILE
     old_path = state.save_dir
-    
-    settings = load_settings()
-    settings["video_path"] = new_path
-    if save_settings(settings):
-        global SAVE_DIR, CONFIG_FILE, LOG_FILE
-        SAVE_DIR = new_path
-        CONFIG_FILE = os.path.join(new_path, "config.json")
-        LOG_FILE = os.path.join(new_path, "wallpaper.log")
-        state.save_dir = new_path
-        
-        reply = QMessageBox.question(
-            None,
-            "Migrate Videos",
-            f"Do you want to copy existing videos from\n{old_path}\nto\n{new_path}?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        
-        if reply == QMessageBox.StandardButton.Yes and os.path.exists(old_path):
-            try:
-                if os.path.exists(os.path.join(old_path, "config.json")):
-                    shutil.copy2(
-                        os.path.join(old_path, "config.json"),
-                        os.path.join(new_path, "config.json")
-                    )
-                
-                for filename in os.listdir(old_path):
-                    if filename.lower().endswith(VIDEO_EXTENSIONS):
-                        src = os.path.join(old_path, filename)
-                        dst = os.path.join(new_path, filename)
-                        if not os.path.exists(dst):
-                            shutil.copy2(src, dst)
-                
-                state.log("Videos migrated successfully")
-            except Exception as e:
-                state.log(f"Error migrating videos: {e}", "ERROR")
-        
-        load_videos()
+    if os.path.normcase(os.path.realpath(old_path)) == os.path.normcase(os.path.realpath(new_path)):
         return True
-    
-    return False
+
+    reply = QMessageBox.question(
+        None, "Copy Videos",
+        f"Copy existing videos from\n{old_path}\nto\n{new_path}?",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+    )
+    new_config = os.path.join(new_path, "config.json")
+    copied_paths = {}
+    try:
+        os.makedirs(new_path, exist_ok=True)
+        if reply == QMessageBox.StandardButton.Yes and os.path.isdir(old_path):
+            for entry in os.scandir(old_path):
+                if not entry.is_file() or not entry.name.lower().endswith(VIDEO_EXTENSIONS):
+                    continue
+                destination = os.path.join(new_path, entry.name)
+                if os.path.exists(destination):
+                    if os.path.isfile(destination):
+                        copied_paths[entry.path] = destination
+                    continue
+                with tempfile.NamedTemporaryFile(dir=new_path, delete=False) as temporary:
+                    temporary_path = temporary.name
+                try:
+                    shutil.copy2(entry.path, temporary_path)
+                    os.rename(temporary_path, destination)
+                    copied_paths[entry.path] = destination
+                finally:
+                    if os.path.exists(temporary_path):
+                        os.unlink(temporary_path)
+
+        if not save_config(new_config, copied_paths):
+            raise OSError("Could not save configuration in the new folder.")
+        settings = load_settings()
+        settings["video_path"] = new_path
+        if not save_settings(settings):
+            raise OSError("Could not save the new storage location.")
+    except OSError as exc:
+        state.log(f"Error changing storage location: {exc}", "ERROR")
+        QMessageBox.warning(None, "Storage Location", str(exc))
+        return False
+
+    SAVE_DIR = new_path
+    CONFIG_FILE = new_config
+    LOG_FILE = os.path.join(new_path, "wallpaper.log")
+    state.save_dir = new_path
+    with state.lock:
+        state.last_video_path = copied_paths.get(state.last_video_path, state.last_video_path)
+        state.monitor_assignments = {
+            monitor: copied_paths.get(path, path)
+            for monitor, path in state.monitor_assignments.items()
+        }
+    load_videos()
+    return True
+
 
 # ==================== CONFIG & DATA ====================
 def load_config():
@@ -354,6 +418,9 @@ def load_config():
                 state.log("Invalid config format, using defaults", "WARNING")
                 return
             
+            if isinstance(config.get('last_video_path'), str):
+                state.last_video_path = config['last_video_path']
+
             if 'mode' in config and config['mode'] in ["span", "duplicate", "individual"]:
                 state.current_mode = config['mode']
             
@@ -361,7 +428,8 @@ def load_config():
                 state.monitor_assignments = {}
                 for k, v in config['assignments'].items():
                     try:
-                        state.monitor_assignments[int(k)] = int(v)
+                        assignment = int(v) if not isinstance(v, str) or v.lstrip("-").isdigit() else v
+                        state.monitor_assignments[int(k)] = assignment
                     except (ValueError, TypeError):
                         continue
                     
@@ -393,6 +461,40 @@ def load_config():
             if 'preferred_format' in config:
                 state.preferred_format = config['preferred_format']
             
+            if isinstance(config.get('keywords'), list):
+                cleaned = []
+                for kw in config['keywords']:
+                    kw = " ".join(str(kw).split())[:60]
+                    if kw and kw.lower() not in [c.lower() for c in cleaned]:
+                        cleaned.append(kw)
+                state.keywords = cleaned[:20]
+            
+            if 'keyword_auto_download' in config:
+                state.keyword_auto_download = bool(config['keyword_auto_download'])
+            
+            for key, attr, lo, hi in (('keyword_per_run', 'keyword_per_run', 1, 10),
+                                      ('keyword_max_gb', 'keyword_max_gb', 1, 200)):
+                if key in config:
+                    try:
+                        setattr(state, attr, max(lo, min(hi, int(config[key]))))
+                    except (ValueError, TypeError):
+                        pass
+            
+            if 'shortcuts_enabled' in config:
+                state.shortcuts_enabled = bool(config['shortcuts_enabled'])
+            
+            if isinstance(config.get('shortcuts'), dict):
+                for action in HOTKEY_ACTIONS:
+                    value = config['shortcuts'].get(action)
+                    if isinstance(value, str) and parse_shortcut(value):
+                        state.shortcuts[action] = value
+            
+            if 'last_keyword_refresh' in config:
+                try:
+                    state.last_keyword_refresh = float(config['last_keyword_refresh'])
+                except (ValueError, TypeError):
+                    pass
+            
             state.log("Configuration loaded")
             
         except Exception as e:
@@ -404,40 +506,51 @@ def load_config():
         except Exception as e:
             state.log(f"Error creating save directory: {e}", "ERROR")
 
-def save_config():
+def save_config(config_file=None, relocated_paths=None):
     """Save configuration safely"""
+    relocated_paths = relocated_paths or {}
     config = {
         'mode': state.current_mode,
-        'assignments': state.monitor_assignments,
+        'last_video_path': relocated_paths.get(state.last_video_path, state.last_video_path),
+        'assignments': {
+            monitor: relocated_paths.get(path, path)
+            for monitor, path in state.monitor_assignments.items()
+        },
         'transition_duration': state.transition_duration,
         'auto_change_enabled': state.auto_change_enabled,
         'auto_change_interval': state.auto_change_interval,
         'theme': state.theme,
         'library_paths': list(state.library_paths),
-        'preferred_format': state.preferred_format
+        'preferred_format': state.preferred_format,
+        'keywords': list(state.keywords),
+        'keyword_auto_download': state.keyword_auto_download,
+        'keyword_per_run': state.keyword_per_run,
+        'keyword_max_gb': state.keyword_max_gb,
+        'last_keyword_refresh': state.last_keyword_refresh,
+        'shortcuts_enabled': state.shortcuts_enabled,
+        'shortcuts': dict(state.shortcuts)
     }
     
-    temp_file = CONFIG_FILE + ".tmp"
+    config_file = config_file or CONFIG_FILE
+    temp_file = config_file + ".tmp"
     try:
         with open(temp_file, 'w', encoding='utf-8') as f:
             json.dump(config, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         
-        if os.path.exists(CONFIG_FILE):
-            os.replace(temp_file, CONFIG_FILE)
-        else:
-            os.rename(temp_file, CONFIG_FILE)
-            
+        os.replace(temp_file, config_file)
         state.log("Configuration saved")
+        return True
             
     except Exception as e:
         state.log(f"Error saving config: {e}", "ERROR")
         try:
             if os.path.exists(temp_file):
                 os.remove(temp_file)
-        except:
+        except OSError:
             pass
+        return False
 
 # ==================== PROCESS MANAGEMENT ====================
 class ProcessManager:
@@ -551,6 +664,21 @@ class ProcessManager:
             return False
 
     @staticmethod
+    def stop_wallpaper_process(process):
+        """Stop a player launched by this instance and drop its tracking entry."""
+        try:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=PROCESS_CLEANUP_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            state.log(f"Could not stop wallpaper process {process.pid}: {exc}", "ERROR")
+        if process.poll() is not None:
+            with state.lock:
+                info = state.process_info.get(process.pid)
+                if info and info["process"] is process:
+                    del state.process_info[process.pid]
+
+    @staticmethod
     def cleanup_dead_processes():
         """Clean up dead processes from state"""
         with state.lock:
@@ -558,8 +686,7 @@ class ProcessManager:
             
             for pid, info in list(state.process_info.items()):
                 try:
-                    process = psutil.Process(pid)
-                    if not process.is_running() or ProcessManager.is_zombie_process(pid):
+                    if info["process"].poll() is not None:
                         dead_pids.append(pid)
                         state.log(f"Found dead/zombie process {pid}, cleaning up")
                 except psutil.NoSuchProcess:
@@ -576,38 +703,6 @@ class ProcessManager:
             
             return len(dead_pids)
 
-    @staticmethod
-    def get_all_mpv_processes():
-        """Get all MPV processes running on the system"""
-        mpv_processes = []
-        try:
-            for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-                try:
-                    if proc.info['name'] and 'mpv' in proc.info['name'].lower():
-                        mpv_processes.append(proc.info)
-                    elif proc.info['cmdline'] and any('mpv' in arg.lower() for arg in proc.info['cmdline']):
-                        mpv_processes.append(proc.info)
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-        except Exception as e:
-            state.log(f"Error scanning for MPV processes: {e}", "ERROR")
-        
-        return mpv_processes
-
-    @staticmethod
-    def cleanup_orphaned_mpv():
-        """Clean up MPV processes that aren't tracked"""
-        our_pids = set(state.process_info.keys())
-        all_mpv = ProcessManager.get_all_mpv_processes()
-        
-        for proc_info in all_mpv:
-            pid = proc_info['pid']
-            if pid not in our_pids:
-                cmdline = ' '.join(proc_info.get('cmdline', [])).lower()
-                if '--geometry' in cmdline and any(res in cmdline for res in ['x', '+']):
-                    state.log(f"Found orphaned MPV process {pid}, terminating")
-                    ProcessManager.graceful_terminate(pid)
-
 # ==================== PROCESS MONITOR THREAD ====================
 class ProcessMonitorThread(QThread):
     """Background thread to monitor process health"""
@@ -622,10 +717,7 @@ class ProcessMonitorThread(QThread):
         
         while self.running and not state.shutting_down:
             try:
-                dead_count = ProcessManager.cleanup_dead_processes()
-                
-                if dead_count > 0:
-                    ProcessManager.cleanup_orphaned_mpv()
+                ProcessManager.cleanup_dead_processes()
                 
                 for _ in range(PROCESS_HEALTH_CHECK_INTERVAL):
                     if not self.running or state.shutting_down:
@@ -639,6 +731,378 @@ class ProcessMonitorThread(QThread):
     def stop(self):
         self.running = False
         state.process_monitor_running = False
+
+# ==================== KEYWORD AUTO-DOWNLOAD ====================
+KEYWORD_REFRESH_SECONDS = 24 * 60 * 60
+
+def get_auto_dir():
+    """Folder that holds auto-downloaded (keyword) videos"""
+    return os.path.join(state.save_dir, "keyword_downloads")
+
+def _manifest_path():
+    return os.path.join(state.save_dir, "keyword_downloads.json")
+
+def load_keyword_manifest():
+    try:
+        with open(_manifest_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("items"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"items": {}}
+
+def save_keyword_manifest(data):
+    tmp = _manifest_path() + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, _manifest_path())
+    except OSError as e:
+        state.log(f"Could not save keyword manifest: {e}", "ERROR")
+
+def _videos_in_use():
+    """Paths currently assigned to a monitor (never delete these)"""
+    in_use = set()
+    if state.last_video_path:
+        in_use.add(state.last_video_path)
+    in_use.update(path for path in state.monitor_assignments.values() if isinstance(path, str))
+    return in_use
+
+def prune_keyword_downloads(max_gb):
+    """Delete the oldest auto-downloaded videos until under the size cap"""
+    cap = int(max_gb * 1024 ** 3)
+    data = load_keyword_manifest()
+    files, total = [], 0
+    for page, item in data["items"].items():
+        f = item.get("file")
+        if f and os.path.isfile(f):
+            try:
+                size = os.path.getsize(f)
+            except OSError:
+                continue
+            total += size
+            files.append((item.get("time", 0), page, f, size))
+    files.sort()
+    in_use = _videos_in_use()
+    removed = 0
+    for _, page, f, size in files:
+        if total <= cap:
+            break
+        if f in in_use:
+            continue
+        try:
+            os.remove(f)
+            total -= size
+            data["items"][page]["file"] = None
+            removed += 1
+            state.log(f"Removed old auto-download: {os.path.basename(f)}")
+        except OSError as e:
+            state.log(f"Could not remove {os.path.basename(f)}: {e}", "WARNING")
+    if removed:
+        save_keyword_manifest(data)
+    return removed
+
+def update_download_progress(bar, percent):
+    bar.setRange(0, 0 if percent < 0 else 100)
+    if percent >= 0:
+        bar.setValue(percent)
+
+
+class KeywordDownloadThread(QThread):
+    """Searches saved keywords and downloads a few new wallpapers for each"""
+    status = pyqtSignal(str)
+    progress = pyqtSignal(int)
+    done = pyqtSignal(int)
+
+    def __init__(self, keywords, per_keyword, max_gb):
+        super().__init__()
+        self.keywords = keywords
+        self.per_keyword = per_keyword
+        self.max_gb = max_gb
+        self._stop = False
+        # Connect to our own methods so they run on the main (GUI) thread
+        self.status.connect(self._on_status)
+        self.progress.connect(self._on_progress)
+        self.done.connect(self._on_done)
+
+    def stop(self):
+        self._stop = True
+
+    def _pause(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end and not self._stop and not state.shutting_down:
+            time.sleep(0.25)
+
+    def _halted(self):
+        return self._stop or state.shutting_down
+
+    def run(self):
+        downloaded = 0
+        searches_ok = 0
+        try:
+            manifest = load_keyword_manifest()
+            items = manifest["items"]
+            auto_dir = get_auto_dir()
+            os.makedirs(auto_dir, exist_ok=True)
+            fmt = state.preferred_format
+            
+            for kw in self.keywords:
+                if self._halted():
+                    break
+                self.status.emit(f"Searching: {kw}")
+                try:
+                    results = search_wallpapers(kw)
+                except Exception as e:
+                    state.log(f"Keyword '{kw}': search failed: {e}", "WARNING")
+                    continue
+                searches_ok += 1
+                
+                fresh = [r for r in results if r.get("page") and r["page"] not in items]
+                random.shuffle(fresh)
+                if not fresh:
+                    state.log(f"Keyword '{kw}': nothing new")
+                    continue
+                
+                got, failures = 0, 0
+                for r in fresh:
+                    if got >= self.per_keyword or failures >= 3 or self._halted():
+                        break
+                    self.status.emit(f"Downloading ({kw}): {r.get('title', 'wallpaper')[:40]}")
+                    try:
+                        path = download_wallpaper(r, fmt, self.progress.emit, dest_dir=auto_dir)
+                    except Exception as e:
+                        failures += 1
+                        state.log(f"Keyword '{kw}': download failed: {e}", "WARNING")
+                        continue
+                    items[r["page"]] = {"title": r.get("title", ""), "keyword": kw,
+                                        "file": path, "time": time.time()}
+                    save_keyword_manifest(manifest)
+                    got += 1
+                    downloaded += 1
+                    self._pause(2)  # be polite to the site
+                self._pause(2)
+            
+            prune_keyword_downloads(self.max_gb)
+        except Exception as e:
+            state.log(f"Keyword refresh error: {e}", "ERROR")
+        finally:
+            if searches_ok == 0 and not self._halted():
+                # Nothing could be searched (offline?) - retry in about an hour
+                # instead of waiting a full day.
+                state.last_keyword_refresh = time.time() - KEYWORD_REFRESH_SECONDS + 3600
+            self.done.emit(downloaded)
+
+    def _on_status(self, text):
+        tab = state.display_tab
+        if tab is not None:
+            tab.kw_status.setText(text)
+            tab.kw_progress.show()
+            self._on_progress(-1)
+
+    def _on_progress(self, percent):
+        tab = state.display_tab
+        if tab is not None:
+            update_download_progress(tab.kw_progress, percent)
+
+    def _on_done(self, count):
+        state.log(f"Keyword refresh finished: {count} new video(s)")
+        tab = state.display_tab
+        if tab is not None:
+            tab.kw_progress.hide()
+            tab.kw_status.setText(f"Last refresh: {count} new video(s)")
+            if count and not state.shutting_down:
+                tab.window().notify_download(
+                    f"Downloaded {count} new wallpaper{'s' if count != 1 else ''}."
+                )
+        save_config()
+        try:
+            load_videos()
+            state.shuffle_queue = []
+            if state.library_tab:
+                state.library_tab.refresh_library()
+            if state.settings_tab:
+                state.settings_tab.update_statistics()
+        except Exception as e:
+            state.log(f"Error after keyword refresh: {e}", "ERROR")
+
+def start_keyword_refresh(force=False):
+    """Start a keyword refresh if one is due (or forced). Returns True if started."""
+    if state.shutting_down or not state.keywords:
+        return False
+    if state.keyword_thread is not None and state.keyword_thread.isRunning():
+        return False
+    if not force:
+        if not state.keyword_auto_download:
+            return False
+        if time.time() - state.last_keyword_refresh < KEYWORD_REFRESH_SECONDS:
+            return False
+    state.last_keyword_refresh = time.time()
+    save_config()
+    state.log(f"Keyword refresh started ({len(state.keywords)} keyword(s))")
+    state.keyword_thread = KeywordDownloadThread(
+        list(state.keywords), state.keyword_per_run, state.keyword_max_gb)
+    state.keyword_thread.start()
+    return True
+
+# ==================== GLOBAL HOTKEYS ====================
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+WM_HOTKEY = 0x0312
+ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+HOTKEY_ID_BASE = 0xB000
+HOTKEY_DEBOUNCE_SECONDS = 0.35
+
+_VK_NAMED = {
+    "LEFT": 0x25, "UP": 0x26, "RIGHT": 0x27, "DOWN": 0x28,
+    "HOME": 0x24, "END": 0x23, "PGUP": 0x21, "PGDOWN": 0x22,
+    "PAGEUP": 0x21, "PAGEDOWN": 0x22, "INS": 0x2D, "INSERT": 0x2D,
+    "DEL": 0x2E, "DELETE": 0x2E, "SPACE": 0x20,
+}
+
+def parse_shortcut(text):
+    """'Ctrl+Alt+Shift+N' -> (modifiers, virtual_key), or None if invalid/unsafe.
+
+    A shortcut needs at least one of Ctrl / Alt / Win, so a global hotkey can
+    never swallow plain typing (or Shift+letter)."""
+    parts = [p.strip() for p in str(text).split("+") if p.strip()]
+    mods, key = 0, None
+    for part in parts:
+        up = part.upper()
+        if up in ("CTRL", "CONTROL"):
+            mods |= MOD_CONTROL
+        elif up == "ALT":
+            mods |= MOD_ALT
+        elif up == "SHIFT":
+            mods |= MOD_SHIFT
+        elif up in ("WIN", "META", "SUPER"):
+            mods |= MOD_WIN
+        elif key is None:
+            key = up
+        else:
+            return None
+    if key is None or not (mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)):
+        return None
+    if len(key) == 1 and key.isascii() and (key.isalpha() or key.isdigit()):
+        return mods, ord(key)
+    if key in _VK_NAMED:
+        return mods, _VK_NAMED[key]
+    if key.startswith("F") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
+        return mods, 0x6F + int(key[1:])
+    return None
+
+def shortcut_warning(text):
+    """Return a warning string for risky-but-valid shortcuts, else ''."""
+    parsed = parse_shortcut(text)
+    if not parsed:
+        return ""
+    mods, vk = parsed
+    is_char = (0x30 <= vk <= 0x39) or (0x41 <= vk <= 0x5A)
+    if is_char and (mods & MOD_CONTROL) and (mods & MOD_ALT) and not (mods & (MOD_SHIFT | MOD_WIN)):
+        return "Ctrl+Alt+letter is AltGr+letter on many keyboards; add Shift to be safe."
+    return ""
+
+_user32_hotkeys = None
+
+def _get_user32():
+    global _user32_hotkeys
+    if _user32_hotkeys is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.RegisterHotKey.argtypes = [ctypes.wintypes.HWND, ctypes.c_int,
+                                     ctypes.wintypes.UINT, ctypes.wintypes.UINT]
+        u.RegisterHotKey.restype = ctypes.wintypes.BOOL
+        u.UnregisterHotKey.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+        u.UnregisterHotKey.restype = ctypes.wintypes.BOOL
+        _user32_hotkeys = u
+    return _user32_hotkeys
+
+def toggle_wallpapers():
+    """Stop wallpapers if any are running, otherwise start them."""
+    with state.lock:
+        running = any(p is not None and p.poll() is None
+                      for procs in state.processes.values() for p in procs)
+    if running:
+        stop_wallpapers()
+    else:
+        start_wallpaper()
+
+class HotkeyManager(QAbstractNativeEventFilter):
+    """System-wide hotkeys via Win32 RegisterHotKey (no extra dependencies).
+
+    Registered on the GUI thread; Windows posts WM_HOTKEY to that thread's
+    message queue, which Qt hands to this filter."""
+
+    def __init__(self):
+        super().__init__()
+        self.ids = {}          # hotkey id -> action name
+        self.last_fire = 0.0
+
+    def unregister_all(self):
+        if not self.ids:
+            return
+        try:
+            user32 = _get_user32()
+            for hk_id in list(self.ids):
+                user32.UnregisterHotKey(None, hk_id)
+        except Exception as e:
+            state.log(f"Error unregistering hotkeys: {e}", "WARNING")
+        self.ids = {}
+
+    def register_all(self):
+        """(Re)register every shortcut. Returns {action: 'ok' | reason}."""
+        self.unregister_all()
+        results = {}
+        if not state.shortcuts_enabled:
+            return results
+        try:
+            user32 = _get_user32()
+        except Exception as e:
+            state.log(f"Hotkeys unavailable: {e}", "ERROR")
+            return {a: "unavailable" for a in HOTKEY_ACTIONS}
+        for n, action in enumerate(HOTKEY_ACTIONS, start=1):
+            parsed = parse_shortcut(state.shortcuts.get(action, ""))
+            if not parsed:
+                results[action] = "invalid shortcut"
+                continue
+            mods, vk = parsed
+            hk_id = HOTKEY_ID_BASE + n
+            if user32.RegisterHotKey(None, hk_id, mods | MOD_NOREPEAT, vk):
+                self.ids[hk_id] = action
+                results[action] = "ok"
+            else:
+                err = ctypes.get_last_error()
+                results[action] = ("already used by another app"
+                                   if err == ERROR_HOTKEY_ALREADY_REGISTERED
+                                   else f"could not register (error {err})")
+                state.log(f"Hotkey '{action}' ({state.shortcuts.get(action)}): {results[action]}", "WARNING")
+        return results
+
+    def nativeEventFilter(self, eventType, message):
+        try:
+            if bytes(eventType) == b"windows_generic_MSG":
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == WM_HOTKEY and msg.wParam in self.ids:
+                    self.fire(self.ids[msg.wParam])
+                    return True, 0
+        except Exception as e:
+            state.log(f"Hotkey event error: {e}", "ERROR")
+        return False, 0
+
+    def fire(self, action):
+        now = time.time()
+        if now - self.last_fire < HOTKEY_DEBOUNCE_SECONDS or state.shutting_down:
+            return
+        self.last_fire = now
+        handlers = {
+            "next": next_wallpaper,
+            "prev": prev_wallpaper,
+            "random": random_wallpaper,
+            "toggle": toggle_wallpapers,
+        }
+        handler = handlers.get(action)
+        if handler:
+            state.log(f"Hotkey: {HOTKEY_LABELS.get(action, action)}")
+            # Run after this event returns so the message loop is not blocked.
+            QTimer.singleShot(0, handler)
 
 # ==================== AUTO-CHANGE TIMER ====================
 class AutoChangeThread(QThread):
@@ -706,6 +1170,19 @@ def cleanup_handler():
         except Exception as e:
             state.log(f"Error stopping process monitor: {e}", "ERROR")
     
+    if state.hotkeys is not None:
+        try:
+            state.hotkeys.unregister_all()
+        except Exception as e:
+            state.log(f"Error releasing hotkeys: {e}", "ERROR")
+    
+    if state.keyword_thread is not None:
+        try:
+            state.keyword_thread.stop()
+            state.keyword_thread.wait(2000)
+        except Exception as e:
+            state.log(f"Error stopping keyword thread: {e}", "ERROR")
+    
     if state.auto_change_thread:
         try:
             state.auto_change_thread.stop()
@@ -714,11 +1191,6 @@ def cleanup_handler():
             state.log(f"Error stopping auto-change thread: {e}", "ERROR")
     
     stop_wallpapers()
-    
-    try:
-        ProcessManager.cleanup_orphaned_mpv()
-    except Exception as e:
-        state.log(f"Error in final orphan cleanup: {e}", "ERROR")
     
     state.log("Cleanup completed")
 
@@ -737,12 +1209,25 @@ def find_mpv():
     """Find mpv executable in common locations with caching"""
     if state.mpv_path:
         return state.mpv_path
-        
+    
+    # Where a bundled copy of mpv would live relative to this app, covering
+    # both PyInstaller layouts: onedir (exe + files side by side, or exe +
+    # "_internal"/bundle dir when using the default contents_directory), and
+    # onefile (files unpacked at runtime under sys._MEIPASS).
+    exe_dir = os.path.dirname(sys.executable)
+    bundle_dir = getattr(sys, '_MEIPASS', exe_dir)
+    
     possible_paths = [
         "mpv",
         "mpv.exe",
-        os.path.join(os.path.dirname(sys.executable), "mpv.exe"),
+        # Bundled directly beside the exe (flat layout / contents_directory='.')
+        os.path.join(exe_dir, "mpv.exe"),
+        os.path.join(exe_dir, "mpv", "mpv.exe"),
+        # Bundled inside PyInstaller's internal/onefile extraction dir
+        os.path.join(bundle_dir, "mpv.exe"),
+        os.path.join(bundle_dir, "mpv", "mpv.exe"),
         os.path.join(os.environ.get('PROGRAMFILES', ''), "mpv", "mpv.exe"),
+        os.path.join(os.environ.get('PROGRAMFILES', ''), "MPV Player", "mpv.exe"),
         os.path.join(os.environ.get('PROGRAMFILES(X86)', ''), "mpv", "mpv.exe"),
         os.path.join(os.path.expanduser("~"), "scoop", "apps", "mpv", "current", "mpv.exe"),
         os.path.join(os.path.expanduser("~"), "AppData", "Local", "Programs", "mpv", "mpv.exe"),
@@ -788,26 +1273,71 @@ def verify_mpv():
 
 # ==================== WINDOW MANAGEMENT ====================
 def find_window(pid, timeout=15):
-    """Find window by PID with improved error handling"""
-    start = time.time()
-    while time.time() - start < timeout and not state.shutting_down:
-        hwnds = []
+    """Find the real MPV video-rendering window for this process.
+
+    Important on Windows 11 / MPV 0.41+: MPV can create BOTH a top-level
+    ``mpv-smtc`` helper window and a top-level ``mpv`` renderer.  The first
+    EnumWindows match is *not* necessarily the renderer.  Reparenting the
+    SMTC helper leaves the real video window top-level; Win+D then minimizes
+    it and desktop clicks can be intercepted.  Never use ``mpv-smtc`` as a
+    fallback for wallpaper playback.
+    """
+    deadline = time.monotonic() + max(0, timeout)
+    last_classes = []
+    while not state.shutting_down:
+        renderers = []
+        matching_classes = []
+
         def callback(hwnd, _):
             try:
                 _, found_pid = win32process.GetWindowThreadProcessId(hwnd)
-                if found_pid == pid:
-                    hwnds.append(hwnd)
-            except (win32process.error, Exception):
-                pass
-                
+                if found_pid != pid:
+                    return
+                cls = win32gui.GetClassName(hwnd)
+                matching_classes.append((hwnd, cls))
+                # Main MPV video HWND on the Windows builds used here.
+                # Deliberately exclude the 'mpv-smtc' media-control helper.
+                if cls.lower() == 'mpv' and win32gui.IsWindow(hwnd):
+                    renderers.append(hwnd)
+            except Exception:
+                return
+
         try:
             win32gui.EnumWindows(callback, None)
-            if hwnds:
-                return hwnds[0]
-        except win32gui.error as e:
-            state.log(f"Error enumerating windows: {e}", "DEBUG")
-            
+        except win32gui.error as exc:
+            state.log(f"MPV window enumeration failed for pid={pid}: {exc}", "WARNING")
+
+        if renderers:
+            # Prefer a visible video renderer when more than one is present.
+            hwnd = next((h for h in renderers if win32gui.IsWindowVisible(h)), renderers[0])
+            state.log(f"v9: selected MAIN MPV video window pid={pid} HWND={hwnd}, "
+                      f"class={win32gui.GetClassName(hwnd)}, matches={matching_classes}")
+            return hwnd
+        last_classes = matching_classes
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.1)
+    state.log(f"v9: no main MPV video window for pid={pid}; "
+              f"seen={last_classes}. Refusing to attach mpv-smtc helper.", "ERROR")
+    return None
+
+
+def get_tracked_video_window(pid):
+    """Use the previously attached HWND for active wallpapers.
+
+    Attached MPV renderers are children of WorkerW and therefore don't show
+    up in a top-level EnumWindows search.  This is important during fades.
+    """
+    with state.lock:
+        info = state.process_info.get(pid, {})
+        hwnd = info.get('hwnd')
+    if hwnd and win32gui.IsWindow(hwnd):
+        try:
+            _, owner_pid = win32process.GetWindowThreadProcessId(hwnd)
+            if owner_pid == pid and win32gui.GetClassName(hwnd).lower() == 'mpv':
+                return hwnd
+        except Exception:
+            pass
     return None
 
 def set_window_opacity(hwnd, opacity):
@@ -852,6 +1382,230 @@ def prepare_window_styles(hwnd):
     except Exception as e:
         state.log(f"Unexpected error in prepare_window_styles: {e}", "ERROR")
         return False
+
+# Windows Explorer desktop layouts vary between Windows 10 and 11.
+# In particular, SHELLDLL_DefView may be hosted by Progman itself.
+def _desktop_child_order(parent):
+    """Read direct child window Z-order (top to bottom), without changing it."""
+    children = []
+    try:
+        hwnd = win32gui.GetWindow(parent, win32con.GW_CHILD)
+        seen = set()
+        while hwnd and hwnd not in seen and len(children) < 256:
+            seen.add(hwnd)
+            children.append((hwnd, win32gui.GetClassName(hwnd)))
+            hwnd = win32gui.GetWindow(hwnd, win32con.GW_HWNDNEXT)
+    except Exception as exc:
+        state.log(f"v8: cannot enumerate Progman children: {exc}", "WARNING")
+    return children
+
+
+def _initialize_explorer_wallpaper_host(progman):
+    """Request the wallpaper layer for both modern and older Explorer layouts.
+
+    0x052C is undocumented.  Newer Windows 11 configurations may create a
+    WorkerW child of Progman for the wallpaper after the (0xD, 1) variant.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        send = user32.SendMessageTimeoutW
+        send.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT,
+                         ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM,
+                         ctypes.wintypes.UINT, ctypes.wintypes.UINT,
+                         ctypes.POINTER(ctypes.c_size_t)]
+        send.restype = ctypes.c_void_p
+        for wp, lp in ((0xD, 0), (0xD, 1)):
+            result = ctypes.c_size_t(0)
+            delivered = send(progman, 0x052C, wp, lp, 0x0002, 1200, ctypes.byref(result))
+            state.log(f"v8: Explorer wallpaper init 0x052C wp={wp:#x} lp={lp} delivered={bool(delivered)}")
+    except Exception as exc:
+        state.log(f"v8: Explorer wallpaper init failed: {exc}", "WARNING")
+
+
+def find_desktop_host():
+    """Use modern Progman child WorkerW first; then classic sibling WorkerW.
+
+    Avoid parenting MPV directly to Progman: previous builds blocked desktop
+    right-click and were hidden by Win+D on this Windows 11 system.
+    """
+    progman = win32gui.FindWindow("Progman", None)
+    if not progman or not win32gui.IsWindow(progman):
+        state.log("v8: Explorer Progman unavailable", "ERROR")
+        return None, None
+
+    # Avoid repeatedly sending an undocumented shell command for each monitor.
+    # Request the raised-desktop WorkerW only when it is not already present.
+    existing = _desktop_child_order(progman)
+    if not any(cls == "WorkerW" for _, cls in existing):
+        _initialize_explorer_wallpaper_host(progman)
+        # The shell may create WorkerW shortly after the message returns.
+        time.sleep(0.15)
+
+    order = []
+    def collect(hwnd, _):
+        try:
+            cls = win32gui.GetClassName(hwnd)
+            if cls in ("WorkerW", "Progman"):
+                order.append((hwnd, cls))
+        except Exception:
+            pass
+    win32gui.EnumWindows(collect, None)
+    icon_hosts = [(hwnd, cls) for hwnd, cls in order
+                  if win32gui.FindWindowEx(hwnd, 0, "SHELLDLL_DefView", None)]
+    if len(icon_hosts) != 1:
+        state.log(f"v8: unsafe icon hosts={icon_hosts}", "ERROR")
+        return None, None
+    icon_host, icon_class = icon_hosts[0]
+    icon_index = next(i for i, (h, _) in enumerate(order) if h == icon_host)
+    state.log(f"v8: Progman={progman}, icon_host={icon_host} ({icon_class}), "
+              f"top_level_WorkerW={sum(c == 'WorkerW' for _, c in order)}, "
+              f"icon_host_top_level_index={icon_index}")
+
+    # New Windows 11 'raised desktop': icons (SHELLDLL_DefView) AND wallpaper
+    # WorkerW can both be direct children of Progman.  WorkerW should appear
+    # *after* SHELLDLL_DefView in child Z-order (top to bottom).
+    if icon_host == progman:
+        children = _desktop_child_order(progman)
+        state.log(f"v8: Progman children top-to-bottom={children[:30]}")
+        icons = [(i, h) for i, (h, cls) in enumerate(children)
+                 if cls == "SHELLDLL_DefView"]
+        if len(icons) == 1:
+            icon_child_index = icons[0][0]
+            for i, (hwnd, cls) in enumerate(children):
+                if cls != "WorkerW" or i <= icon_child_index:
+                    continue
+                if win32gui.FindWindowEx(hwnd, 0, "SHELLDLL_DefView", None):
+                    continue
+                if not win32gui.IsWindowVisible(hwnd):
+                    continue
+                rect = win32gui.GetWindowRect(hwnd)
+                width, height = rect[2] - rect[0], rect[3] - rect[1]
+                if width < 200 or height < 200:
+                    continue
+                state.log(f"v8: selected nested WorkerW={hwnd}, rect={rect}, "
+                          f"below_icon_child={icons[0][1]}")
+                return hwnd, "ProgmanChildWorkerW"
+        state.log("v8: no usable Progman child WorkerW below icons", "WARNING")
+
+    # Older Explorer: a top-level empty WorkerW behind the icon host.
+    for hwnd, cls in order[icon_index + 1:]:
+        if cls != "WorkerW" or not win32gui.IsWindowVisible(hwnd):
+            continue
+        if win32gui.FindWindowEx(hwnd, 0, "SHELLDLL_DefView", None):
+            continue
+        rect = win32gui.GetWindowRect(hwnd)
+        if rect[2] - rect[0] < 200 or rect[3] - rect[1] < 200:
+            continue
+        state.log(f"v8: selected classic background WorkerW={hwnd}, rect={rect}")
+        return hwnd, "TopLevelWorkerW"
+
+    state.log("v8: no verified wallpaper host. Safe failure: keeping desktop interactive.", "ERROR")
+    return None, None
+
+
+def enforce_wallpaper_click_through(hwnd):
+    """Keep MPV out of activation and normal hit-testing after reparenting.
+
+    This is a defensive style configuration, not a guarantee that an Explorer
+    desktop host will forward every click on every Windows build.
+    """
+    try:
+        flags = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        flags |= (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW)
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, flags)
+        # Fully opaque video; layered style permits Windows to use transparent hit-testing.
+        if not set_window_opacity(hwnd, 255):
+            state.log(f"v7: layered-window opacity update failed for HWND={hwnd}", "WARNING")
+        win32gui.SetWindowPos(hwnd, win32con.HWND_BOTTOM, 0, 0, 0, 0,
+            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
+            win32con.SWP_NOACTIVATE | win32con.SWP_FRAMECHANGED)
+        state.log(f"v8: click-through styles HWND={hwnd}: {hex(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE))}")
+    except Exception as exc:
+        state.log(f"v7: click-through configuration failed: {exc}", "ERROR")
+
+
+def watch_desktop_window(hwnd, host):
+    """Monitor Show Desktop effects without manipulating the Explorer host.
+
+    If Explorer hides an attached child, request nonactivating show. Never make
+    the window topmost and never restore a foreground application window.
+    """
+    was_hidden = False
+    while not state.shutting_down:
+        time.sleep(1.5)
+        try:
+            if not win32gui.IsWindow(hwnd):
+                return
+            # Raised-desktop hosts may report a surprising GetParent() value.
+            # Log the discrepancy rather than interrupting wallpaper playback.
+            reported_parent = win32gui.GetParent(hwnd)
+            if reported_parent != host and not getattr(state, '_v8_parent_warned', False):
+                state.log(f"v8: watchdog parent report HWND={hwnd} expected={host} got={reported_parent}", "WARNING")
+                state._v8_parent_warned = True
+            minimized = bool(win32gui.IsIconic(hwnd))
+            visible = bool(win32gui.IsWindowVisible(hwnd))
+            if minimized or not visible:
+                if not was_hidden:
+                    state.log(f"v8: hidden wallpaper HWND={hwnd}, iconic={minimized}, visible={visible}; attempting nonactivating restore", "WARNING")
+                    was_hidden = True
+                if minimized:
+                    win32gui.ShowWindow(hwnd, getattr(win32con, 'SW_SHOWNOACTIVATE', 4))
+                else:
+                    win32gui.ShowWindow(hwnd, getattr(win32con, 'SW_SHOWNA', 8))
+                win32gui.SetWindowPos(hwnd, win32con.HWND_BOTTOM, 0, 0, 0, 0,
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+            elif was_hidden:
+                state.log(f"v7: wallpaper HWND={hwnd} visible again")
+                was_hidden = False
+        except Exception as exc:
+            state.log(f"v7: desktop visibility check failed: {exc}", "WARNING")
+            return
+
+
+def attach_to_desktop(hwnd, x, y, w, h):
+    """Attach MPV below desktop icon layer, verifying parent and child order."""
+    host, kind = find_desktop_host()
+    if not host:
+        return False
+    try:
+        style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+        style = (style & ~win32con.WS_POPUP) | win32con.WS_CHILD | win32con.WS_VISIBLE
+        win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, style)
+        old_parent = win32gui.SetParent(hwnd, host)
+        actual_parent = win32gui.GetParent(hwnd)
+        if actual_parent != host:
+            state.log(f"SetParent verification failed: expected={host} got={actual_parent}", "ERROR")
+            return False
+        # ScreenToClient handles nonzero desktop origins more consistently than
+        # subtracting the host's outer (potentially DPI-adjusted) window rect.
+        local_x, local_y = win32gui.ScreenToClient(host, (x, y))
+        win32gui.SetWindowPos(
+            hwnd, win32con.HWND_BOTTOM, local_x, local_y, w, h,
+            win32con.SWP_NOACTIVATE | win32con.SWP_FRAMECHANGED | win32con.SWP_SHOWWINDOW)
+        # Legacy Progman validation (v6 deliberately never selects this host).
+        if kind == "Progman":
+            icon_view = win32gui.FindWindowEx(host, 0, "SHELLDLL_DefView", None)
+            if not icon_view:
+                state.log("Desktop icons moved during attach; stopping playback", "ERROR")
+                return False
+            # A bottom sibling has no child below it in the Z-order.
+            below = win32gui.GetWindow(hwnd, win32con.GW_HWNDNEXT)
+            state.log(f"Progman bottom-child verification: mpv={hwnd}, "
+                      f"icon_view={icon_view}, below_mp4={below}")
+            if below:
+                state.log("MPV was not placed at the bottom of Progman child order", "ERROR")
+                return False
+        enforce_wallpaper_click_through(hwnd)
+        threading.Thread(target=watch_desktop_window, args=(hwnd, host), daemon=True).start()
+        state.log(f"MPV desktop attachment verified: HWND={hwnd}, host={host} "
+                  f"({kind}), old_parent={old_parent}, rect=({x},{y},{w},{h}), "
+                  f"visible={win32gui.IsWindowVisible(hwnd)}, "
+                  f"styles={hex(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE))}")
+        return True
+    except Exception as exc:
+        state.log(f"Desktop attachment failed ({kind} host {host}): {exc}", "ERROR")
+        return False
+
 
 def keep_at_bottom(hwnd):
     """Keep window at bottom with health checks"""
@@ -962,6 +1716,7 @@ def launch_mpv(video, x, y, width, height):
             
             with state.lock:
                 state.process_info[p.pid] = {
+                    'process': p,
                     'start_time': time.time(),
                     'video': video,
                     'geometry': geometry
@@ -982,11 +1737,12 @@ def launch_mpv(video, x, y, width, height):
 
 def setup_wallpaper_window(p, monitor_idx):
     """Setup wallpaper window with comprehensive error handling"""
+    attached = False
     try:
         hwnd = find_window(p.pid, timeout=10)
         if not hwnd:
             state.log(f"Could not find window for process {p.pid}", "WARNING")
-            return None, None
+            return None
             
         x, y, w, h = get_monitor_geometry(monitor_idx)
         
@@ -994,74 +1750,55 @@ def setup_wallpaper_window(p, monitor_idx):
             win32gui.ShowWindow(hwnd, SW_HIDE)
         except win32gui.error as e:
             state.log(f"Error hiding window: {e}", "ERROR")
-            return None, None
+            return None
         
         if not prepare_window_styles(hwnd):
             state.log("Failed to prepare window styles", "ERROR")
-            return None, None
+            return None
             
         time.sleep(0.4)
         
         if not win32gui.IsWindow(hwnd):
             state.log("Window destroyed during setup", "WARNING")
-            return None, None
+            return None
             
         try:
-            win32gui.SetWindowPos(
-                hwnd, win32con.HWND_BOTTOM, x, y, w, h,
-                win32con.SWP_NOACTIVATE | win32con.SWP_FRAMECHANGED |
-                0x0200 | win32con.SWP_SHOWWINDOW
-            )
+            if not attach_to_desktop(hwnd, x, y, w, h):
+                return None
         except win32gui.error as e:
             state.log(f"Error positioning window: {e}", "ERROR")
-            return None, None
+            return None
         
         with state.lock:
             if p.pid in state.process_info:
                 state.process_info[p.pid]['hwnd'] = hwnd
                 state.process_info[p.pid]['monitor_idx'] = monitor_idx
         
-        bottom_thread = threading.Thread(target=keep_at_bottom, args=(hwnd,), daemon=True)
-        bottom_thread.start()
         
-        return hwnd, p
+        attached = True
+        return hwnd
         
     except Exception as e:
         state.log(f"Unexpected error in setup_wallpaper_window: {e}", "ERROR")
-        return None, None
+        return None
+    finally:
+        if not attached:
+            ProcessManager.stop_wallpaper_process(p)
+
 
 def stop_wallpapers():
     """Stop all wallpaper processes gracefully"""
     state.log("Stopping all wallpapers...")
     
     with state.lock:
-        all_processes = []
-        for procs in state.processes.values():
-            all_processes.extend(procs)
-        
-        state.processes = {}
-        pids_to_stop = list(state.process_info.keys())
-        state.process_info.clear()
-    
-    for p in all_processes:
-        try:
-            if p and p.pid:
-                ProcessManager.graceful_terminate(p.pid)
-        except Exception as e:
-            state.log(f"Error stopping process {p.pid if p else 'unknown'}: {e}", "ERROR")
-    
-    for pid in pids_to_stop:
-        try:
-            ProcessManager.graceful_terminate(pid)
-        except Exception as e:
-            state.log(f"Error stopping process {pid}: {e}", "ERROR")
-    
-    try:
-        ProcessManager.cleanup_orphaned_mpv()
-    except Exception as e:
-        state.log(f"Error in orphan cleanup: {e}", "ERROR")
-    
+        processes = [info["process"] for info in state.process_info.values()]
+        state.processes.clear()
+
+    for process in processes:
+        ProcessManager.stop_wallpaper_process(process)
+
     state.log("All wallpapers stopped")
+
 
 def instant_switch_monitor(monitor_idx, new_video_idx):
     """Instant switch for a monitor"""
@@ -1078,7 +1815,7 @@ def instant_switch_monitor(monitor_idx, new_video_idx):
     for p in old_procs:
         try:
             if p and p.pid:
-                ProcessManager.graceful_terminate(p.pid)
+                ProcessManager.stop_wallpaper_process(p)
         except Exception as e:
             state.log(f"Error terminating old process: {e}", "ERROR")
     
@@ -1088,17 +1825,14 @@ def instant_switch_monitor(monitor_idx, new_video_idx):
         if not p:
             return False
             
-        hwnd, p = setup_wallpaper_window(p, monitor_idx)
+        hwnd = setup_wallpaper_window(p, monitor_idx)
         if hwnd:
             with state.lock:
                 if monitor_idx not in state.processes:
                     state.processes[monitor_idx] = []
                 state.processes[monitor_idx].append(p)
             return True
-        else:
-            if p and p.pid:
-                ProcessManager.graceful_terminate(p.pid)
-            return False
+        return False
         
     except Exception as e:
         state.log(f"Instant switch error: {e}", "ERROR")
@@ -1129,28 +1863,27 @@ def crossfade_monitor(monitor_idx, new_video_idx):
             
         new_hwnd = find_window(new_p.pid, timeout=10)
         if not new_hwnd:
-            ProcessManager.graceful_terminate(new_p.pid)
+            ProcessManager.stop_wallpaper_process(new_p)
             return False
             
         try:
             win32gui.ShowWindow(new_hwnd, SW_HIDE)
         except win32gui.error as e:
             state.log(f"Error hiding new window: {e}", "ERROR")
-            ProcessManager.graceful_terminate(new_p.pid)
+            ProcessManager.stop_wallpaper_process(new_p)
             return False
             
         prepare_window_styles(new_hwnd)
         set_window_opacity(new_hwnd, 0)
         
         try:
-            win32gui.SetWindowPos(
-                new_hwnd, win32con.HWND_BOTTOM, x, y, w, h,
-                win32con.SWP_NOACTIVATE | win32con.SWP_FRAMECHANGED | 
-                0x0200 | win32con.SWP_SHOWWINDOW
-            )
+            if not attach_to_desktop(new_hwnd, x, y, w, h):
+                ProcessManager.stop_wallpaper_process(new_p)
+                return False
+            set_window_opacity(new_hwnd, 0)  # attachment initializes opaque styles; reset for crossfade
         except win32gui.error as e:
             state.log(f"Error positioning new window: {e}", "ERROR")
-            ProcessManager.graceful_terminate(new_p.pid)
+            ProcessManager.stop_wallpaper_process(new_p)
             return False
         
         with state.lock:
@@ -1158,7 +1891,6 @@ def crossfade_monitor(monitor_idx, new_video_idx):
                 state.processes[monitor_idx] = []
             state.processes[monitor_idx].append(new_p)
         
-        threading.Thread(target=keep_at_bottom, args=(new_hwnd,), daemon=True).start()
         
         steps = int(state.transition_duration * 60)
         step_duration = state.transition_duration / steps if steps > 0 else 0.01
@@ -1177,7 +1909,7 @@ def crossfade_monitor(monitor_idx, new_video_idx):
             for old_p in old_procs:
                 try:
                     if old_p and old_p.pid:
-                        old_hwnd = find_window(old_p.pid, timeout=0.1)
+                        old_hwnd = get_tracked_video_window(old_p.pid)
                         if old_hwnd:
                             set_window_opacity(old_hwnd, old_opacity)
                 except Exception:
@@ -1188,7 +1920,7 @@ def crossfade_monitor(monitor_idx, new_video_idx):
         for old_p in old_procs:
             try:
                 if old_p and old_p.pid:
-                    ProcessManager.graceful_terminate(old_p.pid)
+                    ProcessManager.stop_wallpaper_process(old_p)
             except Exception as e:
                 state.log(f"Error terminating old process: {e}", "ERROR")
         
@@ -1228,7 +1960,7 @@ def start_wallpaper(video=None):
         x, y, w, h = get_monitor_geometry()
         p = launch_mpv(video, x, y, w, h)
         if p:
-            hwnd, p = setup_wallpaper_window(p, 0)
+            hwnd = setup_wallpaper_window(p, 0)
             if hwnd:
                 with state.lock:
                     state.processes = {0: [p]}
@@ -1236,7 +1968,7 @@ def start_wallpaper(video=None):
     else:
         for i in range(len(state.monitors)):
             if state.current_mode == "individual":
-                video_idx = state.monitor_assignments.get(i, i) % len(state.videos)
+                video_idx = monitor_video_index(i, i)
             else:
                 video_idx = state.current_index
                 
@@ -1254,11 +1986,12 @@ def next_wallpaper():
         
     with state.lock:
         state.current_index = (state.current_index + 1) % len(state.videos)
+        state.last_video_path = state.videos[state.current_index]
         
         if state.current_mode == "individual":
             for i in range(len(state.monitors)):
-                new_idx = (state.monitor_assignments.get(i, 0) + 1) % len(state.videos)
-                state.monitor_assignments[i] = new_idx
+                new_idx = (monitor_video_index(i, 0) + 1) % len(state.videos)
+                state.monitor_assignments[i] = state.videos[new_idx]
                 threading.Thread(
                     target=crossfade_monitor, 
                     args=(i, new_idx), 
@@ -1267,6 +2000,8 @@ def next_wallpaper():
         else:
             QTimer.singleShot(0, lambda: start_wallpaper())
 
+        save_config()
+
 def prev_wallpaper():
     """Switch to previous wallpaper"""
     if not state.videos:
@@ -1274,11 +2009,12 @@ def prev_wallpaper():
         
     with state.lock:
         state.current_index = (state.current_index - 1) % len(state.videos)
+        state.last_video_path = state.videos[state.current_index]
         
         if state.current_mode == "individual":
             for i in range(len(state.monitors)):
-                new_idx = (state.monitor_assignments.get(i, 0) - 1) % len(state.videos)
-                state.monitor_assignments[i] = new_idx
+                new_idx = (monitor_video_index(i, 0) - 1) % len(state.videos)
+                state.monitor_assignments[i] = state.videos[new_idx]
                 threading.Thread(
                     target=crossfade_monitor, 
                     args=(i, new_idx), 
@@ -1286,6 +2022,24 @@ def prev_wallpaper():
                 ).start()
         else:
             QTimer.singleShot(0, lambda: start_wallpaper())
+
+        save_config()
+
+def pick_shuffled_index():
+    """Shuffle-bag: every video plays once, in random order, before any repeat."""
+    with state.lock:
+        current = None
+        if 0 <= state.current_index < len(state.videos):
+            current = state.videos[state.current_index]
+        for _ in range(2):
+            while state.shuffle_queue:
+                path = state.shuffle_queue.pop()
+                if path in state.video_paths and path != current:
+                    return state.videos.index(path)
+            state.shuffle_queue = list(state.videos)
+            random.shuffle(state.shuffle_queue)
+        # Fallback (should not happen with 2+ videos)
+        return random.randrange(len(state.videos))
 
 def random_wallpaper():
     """Set random wallpaper (thread-safe)"""
@@ -1298,17 +2052,16 @@ def random_wallpaper():
         return
     
     with state.lock:
-        new_index = random.randint(0, len(state.videos) - 1)
-        while len(state.videos) > 1 and new_index == state.current_index:
-            new_index = random.randint(0, len(state.videos) - 1)
-            
+        new_index = pick_shuffled_index()
+
         state.current_index = new_index
+        state.last_video_path = state.videos[new_index]
         video_name = os.path.basename(state.videos[new_index])
         state.log(f"Setting random wallpaper: {video_name}")
         
         if state.current_mode == "individual":
             for i in range(len(state.monitors)):
-                state.monitor_assignments[i] = new_index
+                state.monitor_assignments[i] = state.videos[new_index]
                 threading.Thread(
                     target=crossfade_monitor, 
                     args=(i, new_index), 
@@ -1316,6 +2069,8 @@ def random_wallpaper():
                 ).start()
         else:
             QTimer.singleShot(0, lambda: start_wallpaper(state.videos[new_index]))
+
+        save_config()
 
 # ==================== MOEWALLS SCRAPER WITH FORMAT SELECTION ====================
 def extract_video_urls(page_url):
@@ -1450,7 +2205,7 @@ def extract_video_from_resolution_page(resolution_url):
         state.log(f"Error extracting from resolution page: {e}", "DEBUG")
         return [], []
 
-def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback=None):
+def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback=None, dest_dir=None):
     """Download wallpaper with format selection"""
     page_url = wallpaper_data.get("page")
     if not page_url:
@@ -1504,6 +2259,9 @@ def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback
     
     state.log(f"Downloading {actual_format.upper()} video from: {video_url}")
     
+    target_dir = dest_dir or state.save_dir
+    os.makedirs(target_dir, exist_ok=True)
+
     # Generate filename
     filename = video_url.split("/")[-1].split("?")[0]
     if not filename or '.' not in filename:
@@ -1513,7 +2271,7 @@ def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback
         base = os.path.splitext(filename)[0]
         filename = f"{base}.{actual_format}"
     
-    filepath = os.path.join(state.save_dir, filename)
+    filepath = os.path.join(target_dir, filename)
     
     # Handle duplicates
     if os.path.exists(filepath):
@@ -1521,7 +2279,7 @@ def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback
         counter = 1
         while os.path.exists(filepath):
             new_filename = f"{base}_{counter}{ext}"
-            filepath = os.path.join(state.save_dir, new_filename)
+            filepath = os.path.join(target_dir, new_filename)
             counter += 1
     
     temp_path = filepath + ".tmp"
@@ -1533,23 +2291,24 @@ def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback
         "Referer": "https://moewalls.com/",
     }
     
+    if progress_callback:
+        progress_callback(-1)
     for attempt in range(MAX_RETRIES):
+        r = None
         try:
             r = requests.get(video_url, headers=headers, stream=True, timeout=30, allow_redirects=True)
             r.raise_for_status()
             
             content_type = r.headers.get('content-type', '')
             if 'text/html' in content_type:
-                if attempt < MAX_RETRIES - 1:
-                    state.log(f"Got HTML instead of video, retrying... (attempt {attempt + 1})", "WARNING")
-                    time.sleep(RETRY_DELAY)
-                    continue
-                else:
-                    raise Exception("Server returned HTML instead of video")
+                raise ValueError("Server returned HTML instead of video")
             
-            total = int(r.headers.get('content-length', 0))
+            length = r.headers.get('content-length', '')
+            total = int(length) if length.isascii() and length.isdecimal() else 0
             downloaded = 0
             last_progress = 0
+            if progress_callback:
+                progress_callback(0 if total else -1)
             
             with open(temp_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=8192):
@@ -1557,7 +2316,7 @@ def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback
                         f.write(chunk)
                         downloaded += len(chunk)
                         if progress_callback and total > 0:
-                            progress = int(downloaded * 100 / total)
+                            progress = min(99, downloaded * 100 // total)
                             if progress != last_progress:
                                 progress_callback(progress)
                                 last_progress = progress
@@ -1566,42 +2325,29 @@ def download_wallpaper(wallpaper_data, preferred_format='mp4', progress_callback
                 raise Exception("Downloaded file is empty")
             
             os.rename(temp_path, filepath)
+            if progress_callback:
+                progress_callback(100)
             state.log(f"Download complete: {os.path.basename(filepath)}")
             return filepath
             
-        except requests.Timeout:
-            state.log(f"Download timeout (attempt {attempt + 1})", "WARNING")
-            if attempt < MAX_RETRIES - 1:
-                time.sleep(RETRY_DELAY)
-                try:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-                except:
-                    pass
-            else:
-                raise Exception("Download timed out after multiple attempts")
-                
-        except requests.RequestException as e:
-            state.log(f"Download error (attempt {attempt + 1}): {e}", "WARNING")
-            if attempt < MAX_RETRIES - 1:
-                time.sleep(RETRY_DELAY)
-                try:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-                except:
-                    pass
-            else:
-                raise Exception(f"Download failed: {e}")
-                
-        except Exception as e:
-            state.log(f"Unexpected error: {e}", "ERROR")
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except:
-                pass
+        except Exception as exc:
+            state.log(f"Download attempt {attempt + 1} failed: {exc}", "WARNING")
             if attempt == MAX_RETRIES - 1:
-                raise Exception(f"Download failed: {e}")
+                raise RuntimeError(f"Download failed: {exc}") from exc
+        finally:
+            if r is not None:
+                r.close()
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                state.log(f"Could not remove incomplete download: {exc}", "WARNING")
+
+        if progress_callback:
+            progress_callback(-1)
+        time.sleep(RETRY_DELAY)
+
 
 def search_wallpapers(keyword):
     """Search MoeWalls for wallpapers"""
@@ -1670,7 +2416,7 @@ class SearchThread(QThread):
 
 class DownloadThread(QThread):
     progress = pyqtSignal(int)
-    finished = pyqtSignal(str)
+    downloaded = pyqtSignal(str)
     error = pyqtSignal(str)
 
     def __init__(self, wallpaper_data, preferred_format='mp4'):
@@ -1682,7 +2428,7 @@ class DownloadThread(QThread):
         try:
             state.log(f"Processing wallpaper: {self.wallpaper_data.get('title', 'Unknown')} (format: {self.preferred_format})")
             filepath = download_wallpaper(self.wallpaper_data, self.preferred_format, lambda p: self.progress.emit(p))
-            self.finished.emit(filepath)
+            self.downloaded.emit(filepath)
             
         except Exception as e:
             error_msg = str(e)
@@ -1856,7 +2602,29 @@ class SettingsTab(QWidget):
         storage_layout.addWidget(info_label)
         
         layout.addWidget(storage_box)
-        
+
+        startup_box = QGroupBox("Windows Startup")
+        startup_layout = QVBoxLayout(startup_box)
+        self.startup_check = QCheckBox("Start with Windows (play wallpaper automatically)")
+        self.startup_check.setToolTip(
+            "Launch the application quietly after Windows sign-in, then restore "
+            "your last wallpaper after Explorer loads."
+        )
+        self.startup_check.toggled.connect(self.on_startup_toggled)
+        startup_layout.addWidget(self.startup_check)
+        startup_info = QLabel(
+            "Starts minimized to the system tray after sign-in. "
+            "Keep this application's folder in the same location. "
+            "You can switch this off at any time."
+        )
+        startup_info.setWordWrap(True)
+        startup_info.setStyleSheet("color: #999; padding: 4px;")
+        startup_layout.addWidget(startup_info)
+        self.startup_status = QLabel("")
+        self.startup_status.setWordWrap(True)
+        startup_layout.addWidget(self.startup_status)
+        layout.addWidget(startup_box)
+
         paths_box = QGroupBox("Additional Library Folders")
         paths_layout = QVBoxLayout(paths_box)
         
@@ -1921,8 +2689,39 @@ class SettingsTab(QWidget):
             self.paths_list.addItem(path)
         
         self.subfolders_check.setChecked(settings.get("check_subfolders", False))
+        self.startup_check.blockSignals(True)
+        try:
+            enabled = startup_enabled()
+            self.startup_check.setChecked(enabled)
+            existing = get_registered_command()
+            if enabled:
+                self.startup_status.setText("Enabled for your Windows user account")
+            elif existing:
+                self.startup_status.setText(
+                    "An older/different installation is registered. Check this box "
+                    "to replace its startup entry with the current app."
+                )
+            else:
+                self.startup_status.setText("Disabled")
+        finally:
+            self.startup_check.blockSignals(False)
         self.update_statistics()
     
+    def on_startup_toggled(self, checked):
+        """Register or unregister Windows HKCU Run startup, no admin needed."""
+        try:
+            set_startup_enabled(checked)
+            self.startup_status.setText(
+                "Enabled for your Windows user account" if checked else "Disabled"
+            )
+            state.log("Windows startup " + ("enabled" if checked else "disabled"))
+        except (OSError, ValueError) as exc:
+            state.log(f"Windows startup setting failed: {exc}", "ERROR")
+            self.startup_check.blockSignals(True)
+            self.startup_check.setChecked(startup_enabled())
+            self.startup_check.blockSignals(False)
+            QMessageBox.warning(self, "Windows Startup", str(exc))
+
     def update_statistics(self):
         """Update library statistics"""
         total_size = 0
@@ -2086,6 +2885,7 @@ class MoeWallsTab(QWidget):
         layout.addLayout(format_layout)
         
         self.progress = QProgressBar()
+        self.progress.setFormat("Downloading %p%")
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
         
@@ -2159,57 +2959,56 @@ class MoeWallsTab(QWidget):
         QMessageBox.warning(self, "Search Error", str(error))
 
     def start_download(self, data):
-        self.progress.setVisible(True)
-        self.progress.setValue(0)
-        
         if self.download_thread and self.download_thread.isRunning():
-            self.download_thread.terminate()
-            self.download_thread.wait()
-        
-        preferred_format = self.get_preferred_format()
-        self.download_thread = DownloadThread(data, preferred_format)
-        self.download_thread.progress.connect(self.progress.setValue)
-        self.download_thread.finished.connect(self.on_download_finished)
-        self.download_thread.error.connect(self.on_download_error)
-        self.download_thread.start()
+            self.status_label.setText("A wallpaper is already downloading.")
+            return
+        self._start_download(data, self.get_preferred_format())
+
+    def _start_download(self, data, preferred_format):
+        update_download_progress(self.progress, -1)
+        self.progress.setFormat("Downloading %p%")
+        self.progress.show()
+        self.status_label.setText("Downloading wallpaper...")
+        thread = DownloadThread(data, preferred_format)
+        thread.progress.connect(self._on_download_progress)
+        thread.downloaded.connect(self.on_download_finished)
+        thread.error.connect(self.on_download_error)
+        self.download_thread = thread
+        thread.start()
+
+    def _on_download_progress(self, percent):
+        update_download_progress(self.progress, percent)
 
     def on_download_finished(self, filepath):
-        self.progress.setVisible(False)
-        state.log(f"Downloaded: {os.path.basename(filepath)}")
+        filename = os.path.basename(filepath)
+        self.progress.setFormat("Download complete (%p%)")
+        self.status_label.setText(f"Saved to your library: {filename}")
+        self.window().notify_download(f"Saved to your library: {filename}")
         load_videos()
-        
         if state.library_tab:
             state.library_tab.refresh_library()
         if state.settings_tab:
             state.settings_tab.update_statistics()
-            
-        QMessageBox.information(self, "Download Complete", 
-                               f"Saved to: {os.path.basename(filepath)}")
 
     def on_download_error(self, error):
-        self.progress.setVisible(False)
-        preferred_format = self.get_preferred_format()
-        
+        self.progress.hide()
+        self.status_label.setText(f"Download failed: {error}")
+        thread = self.download_thread
+        preferred_format = thread.preferred_format
         reply = QMessageBox.question(
             self,
             "Download Failed",
             f"Failed to download {preferred_format.upper()} format: {error}\n\n"
-            f"Do you want to try the other format or open the page in browser?",
+            "Choose Yes to try the other format, or No to open the wallpaper page.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
         )
-        
         if reply == QMessageBox.StandardButton.Yes:
-            # Try the other format
+            thread.wait()
             other_format = 'webm' if preferred_format == 'mp4' else 'mp4'
-            self.download_thread = DownloadThread(self.download_thread.wallpaper_data, other_format)
-            self.download_thread.progress.connect(self.progress.setValue)
-            self.download_thread.finished.connect(self.on_download_finished)
-            self.download_thread.error.connect(self.on_download_error)
-            self.download_thread.start()
-            self.progress.setVisible(True)
-            
+            self._start_download(thread.wallpaper_data, other_format)
         elif reply == QMessageBox.StandardButton.No:
-            webbrowser.open(self.download_thread.wallpaper_data["page"])
+            webbrowser.open(thread.wallpaper_data["page"])
+
 
 class LibraryTab(QWidget):
     def __init__(self, parent=None):
@@ -2328,10 +3127,12 @@ class LibraryTab(QWidget):
         try:
             idx = state.videos.index(video_path)
             state.current_index = idx
+            state.last_video_path = video_path
+            save_config()
             
             if state.current_mode == "individual":
                 for i in range(len(state.monitors)):
-                    state.monitor_assignments[i] = idx
+                    state.monitor_assignments[i] = state.videos[idx]
                     threading.Thread(target=crossfade_monitor, args=(i, idx), daemon=True).start()
             else:
                 start_wallpaper(video_path)
@@ -2411,6 +3212,7 @@ class DisplayTab(QWidget):
         super().__init__(parent)
         self.setup_ui()
         self.load_settings()
+        state.display_tab = self
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
@@ -2499,13 +3301,115 @@ class DisplayTab(QWidget):
         
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(1, 120)
-        self.interval_spin.setValue(5)
+        self.interval_spin.setValue(30)
         self.interval_spin.valueChanged.connect(self.on_interval_changed)
         interval_row.addWidget(self.interval_spin)
+        for preset in (5, 10, 15, 30, 60):
+            preset_btn = QPushButton(f"{preset} min")
+            preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            preset_btn.clicked.connect(lambda _checked=False, v=preset: self.interval_spin.setValue(v))
+            interval_row.addWidget(preset_btn)
         interval_row.addStretch()
         
         auto_layout.addLayout(interval_row)
         layout.addWidget(auto_box)
+
+        kw_box = QGroupBox("Auto Keywords")
+        kw_layout = QVBoxLayout(kw_box)
+
+        self.kw_check = QCheckBox("Download new wallpapers for my keywords (at most once a day)")
+        self.kw_check.stateChanged.connect(self.on_kw_auto_changed)
+        kw_layout.addWidget(self.kw_check)
+
+        kw_add_row = QHBoxLayout()
+        self.kw_input = QLineEdit()
+        self.kw_input.setPlaceholderText("Add a keyword, e.g. cozy cabin")
+        self.kw_input.returnPressed.connect(self.on_kw_add)
+        kw_add_row.addWidget(self.kw_input)
+        kw_add_btn = QPushButton("Add")
+        kw_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        kw_add_btn.clicked.connect(self.on_kw_add)
+        kw_add_row.addWidget(kw_add_btn)
+        kw_layout.addLayout(kw_add_row)
+
+        self.kw_list = QListWidget()
+        self.kw_list.setMaximumHeight(110)
+        kw_layout.addWidget(self.kw_list)
+
+        kw_remove_btn = QPushButton("Remove selected keyword")
+        kw_remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        kw_remove_btn.clicked.connect(self.on_kw_remove)
+        kw_layout.addWidget(kw_remove_btn)
+
+        kw_per_row = QHBoxLayout()
+        kw_per_row.addWidget(QLabel("New videos per keyword per refresh:"))
+        self.kw_per_spin = QSpinBox()
+        self.kw_per_spin.setRange(1, 10)
+        self.kw_per_spin.setValue(state.keyword_per_run)
+        self.kw_per_spin.valueChanged.connect(self.on_kw_per_changed)
+        kw_per_row.addWidget(self.kw_per_spin)
+        kw_per_row.addStretch()
+        kw_layout.addLayout(kw_per_row)
+
+        kw_gb_row = QHBoxLayout()
+        kw_gb_row.addWidget(QLabel("Max disk space for auto-downloads:"))
+        self.kw_gb_spin = QSpinBox()
+        self.kw_gb_spin.setRange(1, 200)
+        self.kw_gb_spin.setSuffix(" GB")
+        self.kw_gb_spin.setValue(state.keyword_max_gb)
+        self.kw_gb_spin.valueChanged.connect(self.on_kw_gb_changed)
+        kw_gb_row.addWidget(self.kw_gb_spin)
+        kw_gb_row.addStretch()
+        kw_layout.addLayout(kw_gb_row)
+
+        self.kw_refresh_btn = QPushButton("⬇ Refresh now")
+        self.kw_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.kw_refresh_btn.clicked.connect(self.on_kw_refresh)
+        kw_layout.addWidget(self.kw_refresh_btn)
+
+        self.kw_status = QLabel("")
+        self.kw_status.setWordWrap(True)
+        kw_layout.addWidget(self.kw_status)
+
+        self.kw_progress = QProgressBar()
+        self.kw_progress.setFormat("Downloading %p%")
+        self.kw_progress.hide()
+        kw_layout.addWidget(self.kw_progress)
+
+        layout.addWidget(kw_box)
+
+        hk_box = QGroupBox("Keyboard Shortcuts (work from any app)")
+        hk_layout = QVBoxLayout(hk_box)
+
+        self.hk_check = QCheckBox("Enable global shortcuts")
+        self.hk_check.stateChanged.connect(self.on_hk_enabled_changed)
+        hk_layout.addWidget(self.hk_check)
+
+        self.hk_edits = {}
+        for action in HOTKEY_ACTIONS:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(HOTKEY_LABELS[action]))
+            row.addStretch()
+            edit = QKeySequenceEdit()
+            try:
+                edit.setMaximumSequenceLength(1)
+            except AttributeError:
+                pass  # older Qt: only the first combination is used anyway
+            edit.editingFinished.connect(lambda a=action: self.on_hk_edited(a))
+            row.addWidget(edit)
+            hk_layout.addLayout(row)
+            self.hk_edits[action] = edit
+
+        hk_reset_btn = QPushButton("Reset shortcuts to defaults")
+        hk_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        hk_reset_btn.clicked.connect(self.on_hk_reset)
+        hk_layout.addWidget(hk_reset_btn)
+
+        self.hk_status = QLabel("")
+        self.hk_status.setWordWrap(True)
+        hk_layout.addWidget(self.hk_status)
+
+        layout.addWidget(hk_box)
 
         info_box = QGroupBox("Monitor Information")
         info_layout = QVBoxLayout(info_box)
@@ -2534,6 +3438,18 @@ class DisplayTab(QWidget):
             
             self.auto_check.setChecked(state.auto_change_enabled)
             self.interval_spin.setValue(state.auto_change_interval // 60)
+            
+            self.kw_check.setChecked(state.keyword_auto_download)
+            self.kw_per_spin.setValue(state.keyword_per_run)
+            self.kw_gb_spin.setValue(state.keyword_max_gb)
+            self.kw_list.clear()
+            for kw in state.keywords:
+                self.kw_list.addItem(kw)
+            
+            self.hk_check.setChecked(state.shortcuts_enabled)
+            for action, edit in self.hk_edits.items():
+                edit.setKeySequence(QKeySequence(state.shortcuts.get(action, "")))
+            self.update_hotkey_status()
             
             self.refresh_monitor_assignment()
             
@@ -2567,7 +3483,7 @@ class DisplayTab(QWidget):
                 for v in state.videos:
                     combo.addItem(os.path.basename(v))
                 
-                current = state.monitor_assignments.get(i, i) % len(state.videos) if state.videos else 0
+                current = monitor_video_index(i, i) if state.videos else 0
                 combo.setCurrentIndex(current)
                 
                 combo.currentIndexChanged.connect(
@@ -2631,11 +3547,102 @@ class DisplayTab(QWidget):
         except Exception as e:
             state.log(f"Error changing interval: {e}", "ERROR")
 
+    def update_hotkey_status(self, note=""):
+        if not state.shortcuts_enabled:
+            text = "Shortcuts are off."
+        else:
+            problems = [f"{HOTKEY_LABELS[a]}: {r}" for a, r in state.hotkey_status.items() if r != "ok"]
+            text = "All shortcuts active." if not problems else "Problem - " + "; ".join(problems)
+        self.hk_status.setText((note + " " + text).strip())
+
+    def _apply_hotkeys(self, note=""):
+        if state.hotkeys is not None:
+            state.hotkey_status = state.hotkeys.register_all()
+        self.update_hotkey_status(note)
+
+    def on_hk_enabled_changed(self, state_val):
+        state.shortcuts_enabled = bool(state_val)
+        save_config()
+        self._apply_hotkeys()
+
+    def on_hk_edited(self, action):
+        edit = self.hk_edits[action]
+        text = edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText).split(",")[0].strip()
+        if not text:
+            edit.setKeySequence(QKeySequence(state.shortcuts.get(action, "")))
+            return
+        if not parse_shortcut(text):
+            edit.setKeySequence(QKeySequence(state.shortcuts.get(action, "")))
+            self.update_hotkey_status("Needs Ctrl, Alt or Win plus a letter, number, F-key or arrow.")
+            return
+        if any(a != action and state.shortcuts.get(a, "").lower() == text.lower() for a in HOTKEY_ACTIONS):
+            edit.setKeySequence(QKeySequence(state.shortcuts.get(action, "")))
+            self.update_hotkey_status("That shortcut is already used by another action.")
+            return
+        state.shortcuts[action] = text
+        save_config()
+        self._apply_hotkeys(shortcut_warning(text))
+
+    def on_hk_reset(self):
+        state.shortcuts = dict(DEFAULT_SHORTCUTS)
+        for action, edit in self.hk_edits.items():
+            edit.setKeySequence(QKeySequence(state.shortcuts[action]))
+        save_config()
+        self._apply_hotkeys()
+
+    def on_kw_auto_changed(self, state_val):
+        state.keyword_auto_download = bool(state_val)
+        save_config()
+        state.log(f"Keyword auto-download {'enabled' if state.keyword_auto_download else 'disabled'}")
+        if state.keyword_auto_download and state.keywords:
+            QTimer.singleShot(1000, start_keyword_refresh)
+
+    def on_kw_add(self):
+        kw = " ".join(self.kw_input.text().split())[:60]
+        if not kw:
+            return
+        if len(state.keywords) >= 20:
+            self.kw_status.setText("Keyword limit reached (20)")
+            return
+        if kw.lower() in [k.lower() for k in state.keywords]:
+            self.kw_input.clear()
+            return
+        state.keywords.append(kw)
+        self.kw_list.addItem(kw)
+        self.kw_input.clear()
+        save_config()
+
+    def on_kw_remove(self):
+        for item in self.kw_list.selectedItems():
+            text = item.text()
+            state.keywords = [k for k in state.keywords if k != text]
+            self.kw_list.takeItem(self.kw_list.row(item))
+        save_config()
+
+    def on_kw_per_changed(self, value):
+        state.keyword_per_run = max(1, min(10, value))
+        save_config()
+
+    def on_kw_gb_changed(self, value):
+        state.keyword_max_gb = max(1, min(200, value))
+        save_config()
+
+    def on_kw_refresh(self):
+        if not state.keywords:
+            self.kw_status.setText("Add at least one keyword first")
+            return
+        if start_keyword_refresh(force=True):
+            self.kw_status.setText("Refreshing...")
+            update_download_progress(self.kw_progress, -1)
+            self.kw_progress.show()
+        else:
+            self.kw_status.setText("A refresh is already running")
+
     def on_monitor_video_changed(self, monitor_idx, video_idx):
         """Handle per-monitor video selection"""
         try:
             if 0 <= video_idx < len(state.videos):
-                state.monitor_assignments[monitor_idx] = video_idx
+                state.monitor_assignments[monitor_idx] = state.videos[video_idx]
                 save_config()
                 threading.Thread(target=crossfade_monitor, args=(monitor_idx, video_idx), daemon=True).start()
         except Exception as e:
@@ -2664,6 +3671,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Video Wallpaper Manager")
         self.resize(900, 750)
+        self.autostart_mode = "--autostart" in sys.argv
         
         self.setup_icon()
         
@@ -2677,6 +3685,15 @@ class MainWindow(QMainWindow):
         state.auto_change_thread = AutoChangeThread()
         state.auto_change_thread.start()
         
+        # Global hotkeys (registered before the Settings tab so it can show status)
+        try:
+            self.hotkeys = HotkeyManager()
+            QApplication.instance().installNativeEventFilter(self.hotkeys)
+            state.hotkeys = self.hotkeys
+            state.hotkey_status = self.hotkeys.register_all()
+        except Exception as e:
+            state.log(f"Could not set up hotkeys: {e}", "ERROR")
+        
         self.tabs = QTabWidget()
         self.tabs.addTab(LibraryTab(self), "📁 Library")
         self.tabs.addTab(MoeWallsTab(self), "🌐 MoeWalls")
@@ -2686,6 +3703,73 @@ class MainWindow(QMainWindow):
 
         self.setup_tray()
         QTimer.singleShot(1000, self.check_mpv)
+
+        # Keyword auto-download: check shortly after start, then every 30 min
+        # (a refresh only actually runs when 24h have passed since the last one)
+        self.keyword_timer = QTimer(self)
+        self.keyword_timer.timeout.connect(start_keyword_refresh)
+        self.keyword_timer.start(30 * 60 * 1000)
+        QTimer.singleShot(20000, start_keyword_refresh)
+
+    def _login_wallpaper_running(self):
+        """True when every monitor we expect has a live wallpaper process."""
+        expected = {0} if state.current_mode == "span" else set(range(len(state.monitors)))
+        if not expected:
+            return False
+        with state.lock:
+            for idx in expected:
+                procs = state.processes.get(idx, [])
+                if not any(p is not None and p.poll() is None for p in procs):
+                    return False
+        return True
+
+    def _retry_login_wallpaper(self, attempt, reason):
+        if state.shutting_down:
+            return
+        if attempt >= LOGIN_RESTORE_MAX_ATTEMPTS:
+            state.log(f"Windows startup: giving up after {attempt} attempts ({reason})", "ERROR")
+            return
+        state.log(f"Windows startup: {reason}; retrying "
+                  f"({attempt}/{LOGIN_RESTORE_MAX_ATTEMPTS})", "WARNING")
+        QTimer.singleShot(LOGIN_RESTORE_RETRY_MS,
+                          lambda: self.start_login_wallpaper(attempt + 1))
+
+    def _verify_login_wallpaper(self, attempt):
+        if state.shutting_down:
+            return
+        if self._login_wallpaper_running():
+            state.log("Windows startup: wallpaper is running")
+        else:
+            self._retry_login_wallpaper(attempt, "wallpaper did not attach")
+
+    def start_login_wallpaper(self, attempt=1):
+        """Start saved wallpaper after Windows Explorer gets time to initialize.
+
+        If the desktop (Explorer) is not ready, or the wallpaper fails to attach,
+        retry every few seconds instead of giving up on the first try."""
+        if not self.autostart_mode or state.shutting_down:
+            return
+        try:
+            desktop_ready = bool(win32gui.FindWindow("Progman", None))
+        except Exception:
+            desktop_ready = False
+        if not desktop_ready:
+            self._retry_login_wallpaper(attempt, "desktop not ready")
+            return
+        if not state.videos:
+            state.log("Windows startup: library empty; no wallpaper to restore", "WARNING")
+            return
+        if not find_mpv():
+            state.log("Windows startup: MPV not found; no wallpaper started", "ERROR")
+            return
+        if state.last_video_path not in state.video_paths:
+            state.log("Windows startup: last video unavailable; using first library item", "WARNING")
+        state.log(f"Windows startup: restoring wallpaper in {state.current_mode} mode")
+        # start_wallpaper launches each monitor on a separate daemon thread.
+        # Run after Qt startup rather than during widget construction.
+        start_wallpaper()
+        QTimer.singleShot(LOGIN_RESTORE_VERIFY_MS,
+                          lambda: self._verify_login_wallpaper(attempt))
 
     def setup_icon(self):
         """Setup window icon"""
@@ -2762,10 +3846,18 @@ class MainWindow(QMainWindow):
         except Exception as e:
             state.log(f"Error setting up tray: {e}", "ERROR")
 
+    def notify_download(self, message):
+        tray = getattr(self, "tray_icon", None)
+        if tray is not None and tray.isVisible() and QSystemTrayIcon.supportsMessages():
+            tray.showMessage("Download Complete", message, QSystemTrayIcon.MessageIcon.Information, 5000)
+
     def check_mpv(self):
         """Check if mpv is available"""
         try:
             if not find_mpv():
+                if self.autostart_mode:
+                    state.log("MPV not found at login; wallpaper not started", "ERROR")
+                    return
                 QMessageBox.warning(
                     self,
                     "MPV Not Found",
@@ -2863,11 +3955,18 @@ if __name__ == "__main__":
     
     app.setApplicationName("Video Wallpaper Manager")
     app.setApplicationVersion("2.3")
+    app.setQuitOnLastWindowClosed(False)
     app.setOrganizationName("VideoWallpaper")
     
     try:
         window = MainWindow()
-        window.show()
+        if window.autostart_mode:
+            # Avoid flashing the main window at logon. Delay for Explorer/desktop readiness.
+            window.hide()
+            state.log("Windows startup: hidden in system tray; waiting 12 seconds for desktop")
+            QTimer.singleShot(12000, window.start_login_wallpaper)
+        else:
+            window.show()
         sys.exit(app.exec())
     except Exception as e:
         print(f"Fatal error: {e}")
